@@ -1,0 +1,18 @@
+# Large binary data files (regenerate with run_phase1.py)
+data/*.npy
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Redundant upload folder (use overleaf_upload.zip instead)
+overleaf_upload/
+
+# Jupyter notebook output (run scripts instead)
+notebooks/*.ipynb

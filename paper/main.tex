@@ -1,0 +1,476 @@
+\documentclass[10pt, conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, shapes.geometric}
+\usepackage{placeins}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Automatic Parallelization of Random Forest Training:\\
+A Joblib-Based Empirical Study}
+
+\author{
+  \IEEEauthorblockN{Mohamed Yehia\IEEEauthorrefmark{1},
+                    Nezar Emad\IEEEauthorrefmark{2},
+                    Mohamed Sherif\IEEEauthorrefmark{3},
+                    Karim Ayman\IEEEauthorrefmark{4},
+                    Mostafa Adel\IEEEauthorrefmark{5}}
+  \IEEEauthorblockA{
+    School of Information Technology and Computer Science,
+    Nile University\\
+    CSCI465: Introduction to Parallel Computing \quad
+    Instructor: Dr.\ Islam Tharwat\\
+    Giza, Egypt\\
+    \{M.yehia2215,\,
+      N.emadeldeen2293,\,
+      M.sherif2242,\,
+      K.ayman2246,\,
+      M.adel2265\}@nu.edu.eg
+  }
+}
+
+\maketitle
+
+%----------------------------------------------------------------------
+\begin{abstract}
+Most machine-learning programs run on a single CPU core, even when more
+cores are available.
+In this paper, we show how to automatically parallelize Random Forest
+training using \texttt{scikit-learn}'s \texttt{n\_jobs} parameter, which
+distributes tree construction across all CPU cores via the joblib library—
+with no changes to the algorithm.
+We train Random Forests on the MNIST handwritten-digit dataset across five
+tree-count settings (10–500 trees) and measure both serial
+(\texttt{n\_jobs=1}) and parallel (\texttt{n\_jobs=-1}) performance on an
+8-core machine.
+We also run a thread-count sweep (1–8 cores) to study how speedup scales.
+Results show speedups up to $3.84\times$ with no loss in accuracy.
+Fitting Amdahl's Law to the data reveals a 21.4\% serial fraction,
+giving a theoretical maximum speedup of $4.67\times$.
+\end{abstract}
+
+\begin{IEEEkeywords}
+automatic parallelization, random forest, joblib, embarrassingly parallel,
+Amdahl's law, scikit-learn, multicore, ensemble learning
+\end{IEEEkeywords}
+
+%----------------------------------------------------------------------
+\section{Introduction}
+
+Modern computers typically have 8 or more CPU cores, but most
+machine-learning programs use only one of them at a time.
+This leaves most of the available computing power unused \cite{fonseca2016}.
+Making programs run in parallel automatically—without requiring the
+programmer to manage threads or synchronization—has been an active area
+of research for many years \cite{tournavitis2009}.
+
+The Random Forest algorithm \cite{breiman2001} is a natural fit for
+parallelization.
+A forest is made up of many decision trees, and each tree is built
+independently on its own random sample of the data.
+Since no tree depends on any other, the work can be split across CPU cores
+with no communication between them—this is called an
+\emph{embarrassingly parallel} problem.
+
+In Python, the joblib library handles this kind of transparent parallelism.
+\texttt{scikit-learn} exposes it through the \texttt{n\_jobs} parameter:
+\texttt{n\_jobs=1} runs everything on one core, while
+\texttt{n\_jobs=-1} uses all available cores automatically.
+Recent research has extended this idea to other languages—using AI compilers
+to insert OpenMP directives into C/C++ code \cite{kadosh2024}, and using
+runtime performance models to choose thread counts dynamically \cite{li2008}.
+
+\textbf{Contributions.}
+This paper (1)~benchmarks serial vs.\ parallel Random Forest training
+across five tree-count settings (10–500 trees) with repeated
+high-resolution timing; (2)~studies how speedup scales with core count
+(1–8 cores), measuring speedup and parallel efficiency at each step; and
+(3)~fits Amdahl's Law to the measured data to quantify the inherent serial
+fraction and compute a theoretical speedup ceiling.
+
+%----------------------------------------------------------------------
+\section{Related Work}
+
+\textbf{Automatic program parallelization.}
+Fonseca et al.\ \cite{fonseca2016} built a compiler that analyzes a
+sequential Java program, finds parts that can run independently, and
+rewrites them to use a task-parallel runtime.
+Their results match manually parallelized code on standard benchmarks,
+showing that automatic methods can be competitive.
+Tournavitis et al.\ \cite{tournavitis2009} combined a compiler with a
+machine-learning model to find parallelizable loops in C programs,
+improving on static analysis alone.
+
+\textbf{AI-driven parallelization.}
+Kadosh et al.\ \cite{kadosh2024} trained large language models (LLMs) to
+automatically add OpenMP parallel directives to C/C++ code (OMPar), which
+outperforms earlier tools in both coverage and correctness.
+This reflects the same idea as joblib's \texttt{n\_jobs}: let the tool
+handle parallelism so the user does not have to.
+
+\textbf{Runtime-guided parallelization.}
+Li et al.\ \cite{li2008} trained online models to predict execution time
+across thread counts, allowing a runtime system to choose the best setting
+automatically.
+Their approach of measuring scaling behavior and fitting analytical models
+directly motivated our Amdahl's Law analysis.
+
+\textbf{Parallel machine learning.}
+Ordonez et al.\ \cite{ordonez2019} showed scalable parallel ML by running
+matrix computations inside a parallel database system.
+Their work reinforces the idea that ML tasks with independent sub-problems—
+such as tree building in Random Forests—are strong candidates for automatic
+parallelization.
+
+%----------------------------------------------------------------------
+\section{Proposed Solution}
+
+\subsection{Why Random Forest Parallelizes Well}
+
+A Random Forest trains $T$ decision trees $\{h_1, h_2, \ldots, h_T\}$.
+Each tree is trained on a separate bootstrap sample of the training data,
+with a random feature subset at each split node.
+The final prediction is a majority vote across all trees.
+
+Because every tree is built from scratch with no data shared between trees,
+the problem is fully parallel in structure.
+Ideally, using $P$ cores reduces training time by a factor of $P$.
+In practice, a small fixed cost exists for starting worker processes and
+copying data, which we measure using Amdahl's Law.
+
+\subsection{How joblib Parallelizes the Work}
+
+\texttt{scikit-learn} sends all parallel work to joblib.
+By default, joblib uses the \textbf{loky} backend, which creates worker
+\emph{processes} (not threads).
+This matters because Python's Global Interpreter Lock (GIL) prevents threads
+from running CPU work in true parallel.
+Processes bypass the GIL—each one runs its own Python interpreter and builds
+its assigned trees independently.
+When all workers finish, their trees are collected and merged in the main
+process.
+
+The only user-facing change is setting \texttt{n\_jobs=-1}.
+Everything else is handled automatically.
+
+\subsection{Serial vs.\ Parallel: A Visual Overview}
+
+Fig.~\ref{fig:diagram} shows the core difference between serial and parallel
+training.
+In serial mode, trees are built one at a time on a single core.
+In parallel mode, the trees are split into groups and each group is assigned
+to a separate worker process that runs at the same time.
+
+\begin{figure}[t]
+  \centering
+  \resizebox{\columnwidth}{!}{%
+  \begin{tikzpicture}[
+      box/.style={draw, rounded corners=2pt, minimum width=1.6cm,
+                  minimum height=0.42cm, align=center, font=\small},
+      datab/.style={box, fill=gray!15},
+      coreb/.style={box, fill=blue!20},
+      treeb/.style={box, fill=blue!10, font=\scriptsize, minimum width=1.35cm},
+      mergeb/.style={box, fill=green!20},
+      arr/.style={-{Stealth[length=4.5pt]}, thick}
+    ]
+    %% ---- LEFT: Serial ----
+    \node[datab]  (ds)  at (0.0,  0.00) {Data};
+    \node[coreb]  (cs)  at (0.0, -0.75) {1 Core};
+    \node[treeb]  (t1)  at (0.0, -1.40) {Tree 1};
+    \node[treeb]  (t2)  at (0.0, -1.90) {Tree 2};
+    \node[treeb]  (t3)  at (0.0, -2.40) {Tree 3};
+    \node[font=\scriptsize] (vd) at (0.0, -2.78) {\vdots};
+    \node[treeb]  (tT)  at (0.0, -3.18) {Tree $T$};
+    \node[mergeb] (fs)  at (0.0, -3.90) {Forest};
+
+    \draw[arr] (ds)--(cs);
+    \draw[arr] (cs)--(t1);
+    \draw[arr] (t1)--(t2);
+    \draw[arr] (t2)--(t3);
+    \draw[arr] (t3.south) -- (vd.north);
+    \draw[arr] (vd.south) -- (tT.north);
+    \draw[arr] (tT)--(fs);
+
+    \node[font=\small\bfseries] at (0.0,  0.42) {Serial};
+    \node[font=\scriptsize,gray] at (0.0, -4.28) {\texttt{n\_jobs=1}};
+
+    %% ---- Divider ----
+    \draw[dashed, gray!50, thick] (1.65, 0.60) -- (1.65, -4.50);
+
+    %% ---- RIGHT: Parallel ----
+    \node[datab]  (dp)  at (4.20,  0.00) {Data};
+
+    \node[coreb]  (w1)  at (2.70, -0.95) {Core 1};
+    \node[coreb]  (w2)  at (4.20, -0.95) {Core 2};
+    \node[coreb]  (w3)  at (5.70, -0.95) {Core $P$};
+
+    \node[treeb]  (g1)  at (2.70, -1.85) {T1\ldots Tk};
+    \node[treeb]  (g2)  at (4.20, -1.85) {Tk\ldots T2k};
+    \node[treeb]  (g3)  at (5.70, -1.85) {\ldots T$_T$};
+
+    \node[mergeb] (fp)  at (4.20, -2.90) {Merge $\rightarrow$ Forest};
+
+    \draw[arr] (dp)--(w1);
+    \draw[arr] (dp)--(w2);
+    \draw[arr] (dp)--(w3);
+    \draw[arr] (w1)--(g1);
+    \draw[arr] (w2)--(g2);
+    \draw[arr] (w3)--(g3);
+    \draw[arr] (g1)--(fp);
+    \draw[arr] (g2)--(fp);
+    \draw[arr] (g3)--(fp);
+
+    \node[font=\small\bfseries] at (4.20,  0.42) {Parallel};
+    \node[font=\scriptsize,gray] at (4.20, -3.32) {\texttt{n\_jobs=-1}};
+
+    %% dots between cores
+    \node[font=\small] at (4.95, -0.95) {\ldots};
+  \end{tikzpicture}%
+  }
+  \caption{Serial vs.\ parallel Random Forest execution.
+           In serial mode (left), trees are built one after another.
+           In parallel mode (right), trees are split across $P$ worker
+           processes that all run at the same time, then merged into one
+           forest.}
+  \label{fig:diagram}
+\end{figure}
+
+\subsection{Algorithm}
+
+\begin{algorithm}[t]
+\caption{Parallel Random Forest Training via joblib}
+\label{alg:prf}
+\begin{algorithmic}[1]
+\REQUIRE Training set $\mathcal{D}$, tree count $T$, cores $P$
+\STATE Spawn $P$ loky worker processes
+\STATE Split tree indices $\{1,\ldots,T\}$ into $P$ equal groups
+\FORALL{groups \textbf{in parallel}}
+  \FOR{each tree index $t$ in group}
+    \STATE Draw bootstrap sample $\mathcal{D}_t$ from $\mathcal{D}$
+    \STATE Train decision tree $h_t$ on $\mathcal{D}_t$
+  \ENDFOR
+\ENDFOR
+\STATE Collect all trees and merge into forest $H$
+\RETURN $H$
+\end{algorithmic}
+\end{algorithm}
+
+Algorithm~\ref{alg:prf} summarises the steps.
+Setting \texttt{n\_jobs=-1} is the only code change needed compared to
+standard serial training; everything else is handled automatically by
+scikit-learn and joblib.
+
+%----------------------------------------------------------------------
+\section{Evaluation and Results}
+
+\subsection{Experimental Setup}
+
+\textbf{Hardware and software.}
+All experiments ran on a machine with 8 logical CPU cores running Windows 11.
+Software: Python 3.11.7, \texttt{scikit-learn} 1.8.0, joblib 1.4.2,
+NumPy 1.26.4.
+
+\textbf{Dataset.}
+We use the MNIST handwritten-digit dataset, which contains 70\,000 grayscale
+images of the digits 0–9, each $28\times28$ pixels.
+Each image is flattened to a 784-dimensional feature vector and normalised
+to $[0, 1]$.
+We use an 80/20 train/test split, then work with a 10\,000-sample stratified
+subsample of the training set to keep runtimes reasonable while preserving
+class balance.
+
+\textbf{Timing.}
+Each configuration is measured over 2 independent runs using
+\texttt{time.perf\_counter()}, which wraps only the \texttt{.fit()} call.
+We report the mean and standard deviation of these runs.
+
+\subsection{Serial vs.\ Parallel Training Time}
+
+Table~\ref{tab:results} shows the main results.
+Serial training time grows linearly with the number of trees, as expected.
+Parallel training with \texttt{n\_jobs=-1} is consistently faster, with
+speedups between $2.53\times$ (10 trees) and $3.84\times$ (200 trees).
+Accuracy is the same in both modes for every configuration—parallelism
+affects only speed, not the final model.
+
+\begin{table}[t]
+\caption{Serial vs.\ Parallel Results on MNIST (10\,000 training samples, 8 cores)}
+\label{tab:results}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrrrc}
+\toprule
+\textbf{Trees} & \textbf{Serial (s)} & \textbf{Parallel (s)} & \textbf{Speedup} & \textbf{Acc.} \\
+\midrule
+ 10  & 0.426  & 0.168 & $2.53\times$ & 91.19\% \\
+ 50  & 2.113  & 0.654 & $3.23\times$ & 94.36\% \\
+100  & 4.570  & 1.362 & $3.35\times$ & 94.74\% \\
+200  & 9.540  & 2.488 & $3.84\times$ & 94.91\% \\
+500  & 22.318 & 7.354 & $3.03\times$ & 95.06\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fig.~\ref{fig:time} shows the training time curves for both modes.
+The gap between the two lines grows wider as more trees are added—at 500
+trees, parallel training saves nearly 15 seconds per run.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig1_training_time_vs_estimators}
+  \caption{Mean training time ($\pm$1\,std.\ dev.) for serial and parallel
+           Random Forest as a function of tree count.
+           The shaded bands show run-to-run timing variance.
+           The growing gap shows how time savings increase with more trees.}
+  \label{fig:time}
+\end{figure}
+
+\subsection{Speedup Analysis}
+
+Fig.~\ref{fig:speedup} compares the measured speedup against two reference
+lines: the ideal linear speedup and the Amdahl theoretical maximum.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig10_speedup_vs_ideal_vs_amdahl}
+  \caption{Measured speedup per tree count (blue), compared to the
+           Amdahl theoretical maximum ($f_s = 0.214$, dashed purple) and
+           ideal linear speedup (green) for 8 cores.
+           The gap between measured and ideal is due to joblib overhead
+           and the fixed serial fraction.}
+  \label{fig:speedup}
+\end{figure}
+
+Speedup rises from $2.53\times$ at 10 trees to a peak of $3.84\times$ at
+200 trees, then drops slightly to $3.03\times$ at 500 trees.
+The rise happens because joblib's startup cost (spawning processes, copying
+data) is spread over more useful work as tree count grows.
+The small drop at 500 trees is caused by uneven load balancing: 500 trees
+cannot be divided evenly across 8 cores, so some cores finish early and sit
+idle.
+
+\subsection{Thread-Count Scaling}
+
+To study how speedup changes with core count independently of tree count,
+we fix \texttt{n\_estimators=100} and vary \texttt{n\_jobs}
+$\in \{1, 2, 4, 8\}$.
+Fig.~\ref{fig:threads} and Table~\ref{tab:thread} show the results.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig4_speedup_vs_threads}
+  \caption{Speedup (left axis) and parallel efficiency (right axis) vs.\
+           core count at 100 trees.
+           The dashed line is ideal linear scaling.
+           Efficiency drops as more cores are added because the fixed
+           serial portion of the workload becomes the limiting factor.}
+  \label{fig:threads}
+\end{figure}
+
+\begin{table}[t]
+\caption{Thread-Count Scaling at \texttt{n\_estimators=100}}
+\label{tab:thread}
+\centering
+\begin{tabular}{rrrr}
+\toprule
+\textbf{Cores} & \textbf{Time (s)} & \textbf{Speedup} & \textbf{Efficiency} \\
+\midrule
+1 & 4.686 & $1.00\times$ & 100.0\% \\
+2 & 2.783 & $1.68\times$ &  84.2\% \\
+4 & 1.846 & $2.54\times$ &  63.4\% \\
+8 & 1.466 & $3.20\times$ &  40.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Speedup grows from $1.00\times$ at 1 core to $3.20\times$ at 8 cores.
+At the same time, parallel efficiency drops from 100\% to 40\%.
+This is expected: as more cores are added, the parts of the workload that
+cannot be parallelized become the bottleneck.
+
+\subsection{Amdahl's Law Analysis}
+
+Amdahl's Law \cite{amdahl1967} gives the maximum speedup when only part of
+the work can run in parallel:
+\[
+  S(P) = \frac{1}{f_s + \dfrac{1-f_s}{P}},
+\]
+where $f_s$ is the fraction that must run serially and $P$ is the number of
+cores.
+We fit this model to the thread-sweep data using nonlinear least squares,
+which gives $f_s = 0.214$.
+This means 21.4\% of the workload is inherently serial (joblib process
+management, Python bookkeeping), capping the theoretical speedup at
+$1 / 0.214 \approx 4.67\times$ regardless of how many cores are added.
+Fig.~\ref{fig:amdahl} shows this decomposition: the left subplot breaks
+each timing measurement into its serial and parallelised portions, while
+the right subplot overlays the fitted curve on the measured data and marks
+the ceiling at $4.67\times$.
+
+\begin{figure}[!h]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig13_amdahl_decomposition}
+  \caption{(Left) Training time split into its serial and parallelised
+           parts at each core count.
+           (Right) Amdahl's Law fitted curve vs.\ measured speedup;
+           the shaded region is performance lost to the fixed serial
+           fraction ($f_s = 0.214$).}
+  \label{fig:amdahl}
+\end{figure}
+
+\subsection{Summary}
+
+\begin{itemize}
+  \item \textbf{Best speedup:} $3.84\times$ at 200 trees; $3.20\times$
+        when scaling from 1 to 8 cores.
+  \item \textbf{Accuracy:} Identical between serial and parallel in all
+        tests—the parallel version produces the same model, just faster.
+  \item \textbf{Overhead:} joblib startup cost is noticeable at 10–50 trees
+        but becomes negligible above 100 trees.
+  \item \textbf{Ceiling:} Amdahl's Law puts the maximum speedup at
+        $4.67\times$ due to a 21.4\% serial fraction; adding more than
+        8 cores yields diminishing returns on this workload.
+\end{itemize}
+
+\FloatBarrier
+%----------------------------------------------------------------------
+\section{Conclusion}
+
+This paper measured the real-world benefit of automatic parallelization for
+Random Forest training on an 8-core machine.
+By changing \texttt{n\_jobs} from 1 to $-$1, training time drops by up to
+$3.84\times$ with no change in model accuracy.
+Amdahl's Law analysis shows that 21.4\% of the work is inherently serial,
+placing the theoretical ceiling at $4.67\times$.
+
+The practical message is straightforward: any practitioner training a large
+Random Forest in scikit-learn can cut training time by roughly $4\times$
+on a modern laptop, for free, by setting one parameter.
+
+\textbf{Future work} could explore GPU-accelerated forests with
+cuML~\cite{rapids2022}, which can push speedups by orders of magnitude;
+strategies to reduce the serial fraction at low tree counts where joblib
+overhead dominates; distributed training across multiple machines with
+Dask~\cite{dask2016}; and applying this analysis to other ensemble methods
+such as Gradient Boosting and Extra Trees.
+
+%----------------------------------------------------------------------
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
